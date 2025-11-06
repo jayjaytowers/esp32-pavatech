@@ -4,6 +4,7 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <TM1637Display.h>
+#include <ArduinoOTA.h>
 
 // Configuración WiFi
 #define WIFI_SSID "Wokwi-GUEST"
@@ -38,7 +39,6 @@ enum TempMode {
   MODO_MATE,    // 80°C
   MODO_HERVIR   // 100°C
 };
-
 const int TEMP_TE = 70;
 const int TEMP_MATE = 80;
 const int TEMP_CAFE = 90;
@@ -56,6 +56,11 @@ bool pulsacionLarga = false;
 int animationStep = 0;
 unsigned long lastAnimationTime = 0;
 
+// Nombre de Host para OTA
+const char* hostName = "PavaTech_OTA";
+// Opcional: Contraseña para la actualización
+// const char* otaPassword = "tu_password_segura";
+
 // Objetos
 OneWire oneWire(DS18B20_PIN);
 DallasTemperature sensors(&oneWire);
@@ -71,14 +76,15 @@ AsyncWebServer server(80);
 #define NOTE_C6 1047
 
 // Prototipos
-void playStartupMelody();
-void playBeep();
-void playCompleteMelody();
-void updateDisplay();
-void showAnimation();
-void handleButton();
-void setupWebServer();
-String getModeName(TempMode mode);
+void playStartupMelody ();
+void playBeep ();
+void playCompleteMelody ();
+void updateDisplay ();
+void showAnimation ();
+void handleButton ();
+void setupWebServer ();
+void setupOTA ();
+String getModeName (TempMode mode);
 
 void setup() {
   Serial.begin(115200);
@@ -101,26 +107,34 @@ void setup() {
   display.setSegments (SEG_HOLA); // Mostrar durante conexión
   
   while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+    delay (500);
+    Serial.print (".");
   }
   
-  Serial.println("\nWiFi conectado");
-  Serial.print("IP: ");
-  Serial.println(WiFi.localIP());
+  Serial.println ("\nWiFi conectado");
+  Serial.print ("IP: ");
+  Serial.println (WiFi.localIP());
   
   // Configurar NTP
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+  configTime (gmtOffset_sec, daylightOffset_sec, ntpServer);
   
   // Configurar servidor web
-  setupWebServer();
-  server.begin();
+  setupWebServer ();
+  server.begin ();
   
+  // Inicializar OTA
+  setupOTA ();
+
   // Melodía de inicio
-  playStartupMelody();
+  playStartupMelody ();
 }
 
 void loop() {
+
+  // Permite que OTA revise si hay una actualización pendiente
+  ArduinoOTA.handle();
+  
+  // manejar pulsador
   handleButton();
   
   // Leer temperatura cada 500ms
@@ -134,29 +148,29 @@ void loop() {
   // Control de calentamiento
   if (calentando) {
     if (tempActual >= tempObjetivo) {
-      digitalWrite(RELAY_PIN, LOW);
+      digitalWrite (RELAY_PIN, LOW);
       calentando = false;
-      playCompleteMelody();
+      playCompleteMelody ();
       modoActual = MODO_RELOJ;
     }
     // Mostrar animación mientras calienta
-    if (millis() - lastAnimationTime > 300) {
-      showAnimation();
+    if (millis () - lastAnimationTime > 300) {
+      showAnimation ();
       lastAnimationTime = millis();
     }
   } else {
     // Actualizar display cada 200ms cuando no está calentando
     static unsigned long lastDisplayUpdate = 0;
     if (millis() - lastDisplayUpdate > 200) {
-      updateDisplay();
-      lastDisplayUpdate = millis();
+      updateDisplay ();
+      lastDisplayUpdate = millis ();
     }
   }
   
-  delay(10);
+  delay (10);
 }
 
-void handleButton() {
+void handleButton () {
   bool buttonState = digitalRead(BUTTON_PIN) == LOW;
   
   if (buttonState && !botonPresionado) {
@@ -641,4 +655,52 @@ void setupWebServer() {
     playBeep();
     request->send(200, "text/plain", "OK");
   });
+}
+
+void setupOTA() {
+  // Establecer el nombre del host (opcional, pero ayuda a identificarlo)
+  ArduinoOTA.setHostname (hostName);
+
+  // Si quieres usar una contraseña (recomendado)
+  // ArduinoOTA.setPassword(otaPassword); 
+
+  // Handlers para seguimiento del proceso de actualización
+  ArduinoOTA.onStart ([]() {
+    // Nota: El display TM1637 usa el bus de interrupción, 
+    // es bueno apagar otros procesos
+    Serial.println ("Inicio de actualización OTA...");
+    display.clear (); // Limpia el display durante la actualización
+  });
+
+  ArduinoOTA.onEnd ([]() {
+    Serial.println ("\nFin de la actualización.");
+  });
+
+  ArduinoOTA.onProgress ([](unsigned int progress, unsigned int total) {
+    Serial.printf("Progreso: %u%%\r", (progress / (total / 100)));
+    // Opcional: Mostrar el progreso en el TM1637 (ej: "UPd0" a "UPd9")
+    int percent = (progress / (total / 100));
+    if (percent % 10 == 0) { // No actualizar demasiado rápido
+        uint8_t segments[] = {
+          SEG_B | SEG_C | SEG_E | SEG_F, // U
+          SEG_D | SEG_E | SEG_G,         // P
+          SEG_A | SEG_B | SEG_C | SEG_D | SEG_E | SEG_F | SEG_G, // d
+          display.encodeDigit(percent / 10)
+        };
+        display.setSegments (segments);
+    }
+  });
+
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("Error [%u]: ", error);
+    if (error == OTA_AUTH_ERROR) Serial.println("Fallo de Autenticación");
+    else if (error == OTA_BEGIN_ERROR) Serial.println("Fallo de Inicio");
+    else if (error == OTA_CONNECT_ERROR) Serial.println("Fallo de Conexión");
+    else if (error == OTA_RECEIVE_ERROR) Serial.println("Fallo de Recepción");
+    else if (error == OTA_END_ERROR) Serial.println("Fallo de Fin");
+  });
+
+  ArduinoOTA.begin();
+
+  Serial.println("OTA inicializado. Nombre: " + String(hostName));
 }
