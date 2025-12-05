@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <ArduinoOTA.h>
 #include <ESPAsyncWebServer.h>
 #include <time.h>
 #include <OneWire.h>
@@ -6,9 +7,8 @@
 #include <TM1637Display.h>
 
 // Configuración WiFi
-#define WIFI_SSID "Wokwi-GUEST"
-#define WIFI_PASSWORD ""
-#define WIFI_CHANNEL 6 // Defining the WiFi channel speeds up the connection
+#define WIFI_SSID "Claro-Fibra 2218"
+#define WIFI_PASSWORD "13022171"
 
 const uint8_t SEG_HOLA [] = {
 	SEG_B | SEG_C | SEG_E | SEG_F | SEG_G,           // H
@@ -23,12 +23,17 @@ const long gmtOffset_sec = -10800; // GMT-3 para Argentina
 const int daylightOffset_sec = 0;
 
 // Pines
-#define BUTTON_PIN 12
-#define BUZZER_PIN 14
-#define RELAY_PIN 15
-#define DS18B20_PIN 13
-#define TM1637_CLK 22
-#define TM1637_DIO 23
+#define BUTTON_PIN  10
+#define BUZZER_PIN  2
+#define RELAY_PIN   3
+#define DS18B20_PIN 4
+#define TM1637_CLK  1
+#define TM1637_DIO  0
+#define TENSION     20
+#define TEMP_TE     70
+#define TEMP_MATE   80
+#define TEMP_CAFE   90
+#define TEMP_HERVIR 100
 
 // Temperaturas preestablecidas
 enum TempMode {
@@ -39,28 +44,26 @@ enum TempMode {
   MODO_HERVIR   // 100°C
 };
 
-const int TEMP_TE = 70;
-const int TEMP_MATE = 80;
-const int TEMP_CAFE = 90;
-const int TEMP_HERVIR = 100;
-
 // Variables globales
-TempMode modoActual = MODO_RELOJ;
-TempMode modoElegido = MODO_TE;
-bool calentando = false;
-float tempActual = 0.0;
-int tempObjetivo = 0;
-unsigned long buttonPressTime = 0;
-bool botonPresionado = false;
-bool pulsacionLarga = false;
+TempMode ModoActual = MODO_RELOJ;
+TempMode ModoElegido = MODO_TE;
+bool Calentando = false;
+float TempActual = 0.0;
+int TempObjetivo = 0;
+unsigned long UltimaPulsacion = 0;
+bool BotonPresionado = false;
+bool PulsacionLarga = false;
 int animationStep = 0;
-unsigned long lastAnimationTime = 0;
+unsigned long UltimaAnimacion = 0;
+struct tm timeinfo;
+unsigned long UltimoParpadeo = 0;
+bool Parpadeo = true;
 
 // Objetos
-OneWire oneWire(DS18B20_PIN);
-DallasTemperature sensors(&oneWire);
-TM1637Display display(TM1637_CLK, TM1637_DIO);
-AsyncWebServer server(80);
+OneWire oneWire (DS18B20_PIN);
+DallasTemperature sensors (&oneWire);
+TM1637Display display (TM1637_CLK, TM1637_DIO);
+AsyncWebServer server (80);
 
 // Notas musicales
 #define NOTE_C5 523
@@ -71,84 +74,100 @@ AsyncWebServer server(80);
 #define NOTE_C6 1047
 
 // Prototipos
-void playStartupMelody();
-void playBeep();
-void playCompleteMelody();
-void updateDisplay();
-void showAnimation();
-void handleButton();
-void setupWebServer();
-String getModeName(TempMode mode);
+void playStartupMelody ();
+void playBeep ();
+void playCompleteMelody ();
+void actualizarDisplay ();
+void showAnimation ();
+void handleButton ();
+void setupWebServer ();
+String getModeName (TempMode mode);
 
-void setup() {
-  Serial.begin(115200);
+void setup () {
+  Serial.begin (115200);
   
   // Configurar pines
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
-  pinMode(BUZZER_PIN, OUTPUT);
-  pinMode(RELAY_PIN, OUTPUT);
-  digitalWrite(RELAY_PIN, LOW);
+  pinMode (BUTTON_PIN, INPUT_PULLUP);
+  pinMode (BUZZER_PIN, OUTPUT);
+  pinMode (RELAY_PIN, OUTPUT);
+  pinMode (TENSION, INPUT);
+  digitalWrite (RELAY_PIN, LOW);
+  
+  // Inicializar Buzzer para evitar error ledc
+  tone (BUZZER_PIN, 1000, 1);
+  delay (1);
+  noTone (BUZZER_PIN);
   
   // Inicializar display
-  display.setBrightness(7);
-  display.showNumberDec(0, false);
+  display.setBrightness (7);
+  display.showNumberDec (0, false);
   
   // Inicializar sensor de temperatura
-  sensors.begin();
+  sensors.begin ();
   
   // Conectar WiFi
-  WiFi.begin (WIFI_SSID, WIFI_PASSWORD, WIFI_CHANNEL);
+  WiFi.begin (WIFI_SSID, WIFI_PASSWORD);
   display.setSegments (SEG_HOLA); // Mostrar durante conexión
   
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+  while (WiFi.status () != WL_CONNECTED) {
+    delay (500);
+    Serial.print (".");
   }
   
-  Serial.println("\nWiFi conectado");
-  Serial.print("IP: ");
-  Serial.println(WiFi.localIP());
+  Serial.println ("\nWiFi conectado");
+  Serial.print ("IP: ");
+  Serial.println (WiFi.localIP());
   
   // Configurar NTP
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+  configTime (gmtOffset_sec, daylightOffset_sec, ntpServer);
+  
+  // Sincronizacion horaria inicial
+  if (getLocalTime (&timeinfo))
+    playBeep ();
+
+  // Configurar OTA
+  ArduinoOTA.setHostname ("Pavatech");
+  ArduinoOTA.begin ();
   
   // Configurar servidor web
-  setupWebServer();
-  server.begin();
+  setupWebServer ();
+  server.begin ();
   
   // Melodía de inicio
-  playStartupMelody();
+  playStartupMelody ();
 }
 
 void loop() {
-  handleButton();
+
+  ArduinoOTA.handle ();
+  handleButton ();
   
   // Leer temperatura cada 500ms
   static unsigned long lastTempRead = 0;
-  if (millis() - lastTempRead > 500) {
-    sensors.requestTemperatures();
-    tempActual = sensors.getTempCByIndex(0);
-    lastTempRead = millis();
+  if (millis () - lastTempRead > 500) {
+    sensors.requestTemperatures ();
+    TempActual = sensors.getTempCByIndex (0);
+    lastTempRead = millis ();
   }
   
   // Control de calentamiento
-  if (calentando) {
-    if (tempActual >= tempObjetivo) {
-      digitalWrite(RELAY_PIN, LOW);
-      calentando = false;
-      playCompleteMelody();
-      modoActual = MODO_RELOJ;
+  if (Calentando) {
+    if (TempActual >= TempObjetivo) {
+      digitalWrite (RELAY_PIN, LOW);
+      Calentando = false;
+      playCompleteMelody ();
+      ModoActual = MODO_RELOJ;
     }
     // Mostrar animación mientras calienta
-    if (millis() - lastAnimationTime > 300) {
-      showAnimation();
-      lastAnimationTime = millis();
-    }
+    //if (ModoActual != MODO_RELOJ && (millis () - UltimaAnimacion > 800)) {
+      //showAnimation ();
+      //UltimaAnimacion = millis();
+    //}
   } else {
     // Actualizar display cada 200ms cuando no está calentando
     static unsigned long lastDisplayUpdate = 0;
     if (millis() - lastDisplayUpdate > 200) {
-      updateDisplay();
+      actualizarDisplay();
       lastDisplayUpdate = millis();
     }
   }
@@ -157,99 +176,136 @@ void loop() {
 }
 
 void handleButton() {
-  bool buttonState = digitalRead(BUTTON_PIN) == LOW;
+  bool estadoBoton = digitalRead(BUTTON_PIN);
   
-  if (buttonState && !botonPresionado) {
+  if (estadoBoton && !BotonPresionado) {
     // Botón presionado
-    botonPresionado = true;
-    buttonPressTime = millis();
-    pulsacionLarga = false;
+    BotonPresionado = true;
+    UltimaPulsacion = millis();
+    PulsacionLarga = false;
   }
   
-  if (botonPresionado && buttonState) {
+  if (BotonPresionado && estadoBoton) {
     // Detectar pulsación larga (> 1 segundo)
-    if (!pulsacionLarga && (millis() - buttonPressTime > 1000)) {
-      pulsacionLarga = true;
+    if (!PulsacionLarga && (millis() - UltimaPulsacion > 1000)) {
+      PulsacionLarga = true;
       // Pulsación larga: iniciar calentamiento
-      playBeep();
-      delay(100);
-      playBeep();
+      playBeep ();
+      delay (100);
+      playBeep ();
       
-      switch(modoElegido) {
-        case MODO_TE: tempObjetivo = TEMP_TE; break;
-        case MODO_CAFE: tempObjetivo = TEMP_CAFE; break;
-        case MODO_MATE: tempObjetivo = TEMP_MATE; break;
-        case MODO_HERVIR: tempObjetivo = TEMP_HERVIR; break;
-        default: tempObjetivo = TEMP_HERVIR;
+      switch (ModoElegido) {
+        case MODO_TE: TempObjetivo = TEMP_TE; break;
+        case MODO_CAFE: TempObjetivo = TEMP_CAFE; break;
+        case MODO_MATE: TempObjetivo = TEMP_MATE; break;
+        case MODO_HERVIR: TempObjetivo = TEMP_HERVIR; break;
+        default: TempObjetivo = TEMP_HERVIR;
       }
-      
-      calentando = true;
-      digitalWrite(RELAY_PIN, HIGH);
+      Calentando = true;
+      digitalWrite (RELAY_PIN, HIGH);
       animationStep = 0;
     }
   }
   
-  if (!buttonState && botonPresionado) {
+  if (!estadoBoton && BotonPresionado) {
     // Botón liberado
-    if (!pulsacionLarga) {
+    if (!PulsacionLarga) {
       // Pulsación corta: cambiar modo
       playBeep();
       
-      if (modoActual == MODO_RELOJ) {
-        modoActual = MODO_TE;
-        modoElegido = MODO_TE;
+      if (ModoActual == MODO_RELOJ) {
+        ModoActual = MODO_TE;
+        ModoElegido = MODO_TE;
       } else {
-        switch(modoElegido) {
-          case MODO_TE: modoElegido = MODO_MATE; break;
-          case MODO_MATE: modoElegido = MODO_CAFE; break;
-          case MODO_CAFE: modoElegido = MODO_HERVIR; break;
-          case MODO_HERVIR: modoElegido = MODO_TE; break;
+        switch(ModoElegido) {
+          case MODO_TE: ModoElegido = MODO_MATE; break;
+          case MODO_MATE: ModoElegido = MODO_CAFE; break;
+          case MODO_CAFE: ModoElegido = MODO_HERVIR; break;
+          case MODO_HERVIR: ModoElegido = MODO_TE; break;
         }
-        modoActual = modoElegido;
+        ModoActual = ModoElegido;
       }
     }
-    botonPresionado = false;
+    BotonPresionado = false;
   }
 }
 
-void updateDisplay() {
-  if (modoActual == MODO_RELOJ) {
-    // Mostrar hora
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo)) {
-      int displayTime = timeinfo.tm_hour * 100 + timeinfo.tm_min;
-      display.showNumberDecEx(displayTime, 0b01000000, true);
-    }
-  } else {
+void actualizarDisplay () {
+  
+  unsigned long ahorita = millis ();
+  if (ahorita - UltimoParpadeo >= 1000) {
+    Parpadeo = !Parpadeo;
+    UltimoParpadeo = ahorita;
+  }
+  
+  if (ModoActual == MODO_RELOJ) {
+    // Mostrar hora con parpadeo de los dos puntos cada segundo
+    int horaActual = timeinfo.tm_hour * 100 + timeinfo.tm_min;
+    uint8_t dosPuntos = Parpadeo ? 0b01000000 : 0;  // 0b01000000 = dos puntos encendidos
+    display.showNumberDecEx (horaActual, dosPuntos, true); // true = rellenar con ceros a la izquierda
+  }
+  else {
     // Mostrar temperatura objetivo
     int temp = 0;
-    switch(modoActual) {
+    switch(ModoActual) {
       case MODO_TE: temp = TEMP_TE; break;
       case MODO_CAFE: temp = TEMP_CAFE; break;
       case MODO_MATE: temp = TEMP_MATE; break;
       case MODO_HERVIR: temp = TEMP_HERVIR; break;
       default: temp = 0;
     }
-    display.showNumberDec(temp, false);
+    //display.showNumberDec(temp, false);
+    uint8_t tempCelsius [] = {
+      display.encodeDigit (temp / 10), // Decenas
+      display.encodeDigit (temp % 10), // Unidades
+      SEG_A | SEG_B | SEG_F | SEG_G,   // Símbolo de grados
+      SEG_A | SEG_D | SEG_E | SEG_F    // Letra C
+    };
+
+    if (!Calentando)
+      display.setSegments (tempCelsius);
+    else
+      if (Parpadeo)
+        display.clear (); // apago el display
+      else
+        display.setSegments (tempCelsius);
   }
 }
 
 void showAnimation() {
-  // Animación tipo "snake"
-  uint8_t segments[] = {0x00, 0x00, 0x00, 0x00};
+
+  // Patrones de segmentos para la animación de rueda
+  const uint8_t wheel_frames[] = {
+    0b00000001, // A
+    0b00000010, // B
+    0b00000100, // C
+    0b00001000, // D
+    0b00010000, // E
+    0b00100000, // F
+    0b01000000  // G
+  };
+  const int num_frames = sizeof(wheel_frames) / sizeof(wheel_frames[0]);
+  int current_frame_index = 0;
+  unsigned long last_update_time = 0;
+  const long update_interval = 100; // Intervalo en ms para cambiar el frame de la rueda
   
-  int pos = animationStep % 6;
-  int digit = pos / 2;
-  bool isTop = (pos % 2) == 0;
+  unsigned long current_time = millis();
   
-  if (isTop) {
-    segments[digit] = 0b00000001; // Segmento superior
-  } else {
-    segments[digit] = 0b00001000; // Segmento inferior
+  // Lógica de avance de la rueda
+  if (current_time - last_update_time >= update_interval) {
+    current_frame_index = (current_frame_index + 1) % num_frames;
+    last_update_time = current_time;
   }
   
-  display.setSegments(segments);
-  animationStep++;
+  // Array de 4 bytes (patrones de segmentos para los 4 dígitos)
+  uint8_t data[] = { 0, 0, 0, 0 }; 
+
+  // 2. Aplicar el efecto de rueda en el dígito 0 (izquierda)
+  data[0] = wheel_frames[current_frame_index];
+
+  // Enviar el array de segmentos al display. 
+  // La función showSegments recibe un array de 4 bytes y la posición inicial (0)
+  display.setSegments(data, 4, 0);
 }
 
 void playStartupMelody() {
@@ -606,10 +662,10 @@ void setupWebServer() {
   // API endpoint para datos
   server.on("/data", HTTP_GET, [](AsyncWebServerRequest *request){
     String json = "{";
-    json += "\"temp\":" + String(tempActual) + ",";
-    json += "\"mode\":\"" + getModeName(modoActual) + "\",";
-    json += "\"target\":" + String(tempObjetivo) + ",";
-    json += "\"heating\":" + String(calentando ? "true" : "false");
+    json += "\"temp\":" + String(TempActual) + ",";
+    json += "\"mode\":\"" + getModeName(ModoActual) + "\",";
+    json += "\"target\":" + String(TempObjetivo) + ",";
+    json += "\"heating\":" + String(Calentando ? "true" : "false");
     json += "}";
     request->send(200, "application/json", json);
   });
@@ -619,8 +675,8 @@ void setupWebServer() {
     if (request->hasParam("temp")) {
       int temp = request->getParam("temp")->value().toInt();
       if (temp == 70 || temp == 80 || temp == 90 || temp == 100) {
-        tempObjetivo = temp;
-        calentando = true;
+        TempObjetivo = temp;
+        Calentando = true;
         digitalWrite(RELAY_PIN, HIGH);
         animationStep = 0;
         playBeep();
@@ -635,9 +691,9 @@ void setupWebServer() {
 
   // Endpoint para detener calentamiento
   server.on("/stop", HTTP_GET, [](AsyncWebServerRequest *request){
-    calentando = false;
+    Calentando = false;
     digitalWrite(RELAY_PIN, LOW);
-    modoActual = MODO_RELOJ;
+    ModoActual = MODO_RELOJ;
     playBeep();
     request->send(200, "text/plain", "OK");
   });
